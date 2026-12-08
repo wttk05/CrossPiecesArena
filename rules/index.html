@@ -172,7 +172,7 @@ strong { font-weight: 700; }
   box-shadow: inset 0 2px 4px rgba(0, 0, 0, .35);
 }
 .view-tab:hover { color: var(--amber); }
-html:not([data-view="notes"]) .view-tab[data-view-tab="rules"],
+html:not([data-view]) .view-tab[data-view-tab="rules"],
 html[data-view="notes"] .view-tab[data-view-tab="notes"] {
   color: var(--ink);
   background: linear-gradient(180deg, #ffd977, #e7b041);
@@ -180,13 +180,13 @@ html[data-view="notes"] .view-tab[data-view-tab="notes"] {
 }
 
 /* 表示する面は html の data-view で決める（描画前に head のスクリプトが設定する） */
-html[data-view="notes"] .hero,
-html[data-view="notes"] #main,
-html[data-view="notes"] [data-nav="rules"],
-html[data-view="notes"] [data-rules-only],
-html:not([data-view="notes"]) #patch-notes,
-html:not([data-view="notes"]) [data-nav="notes"] { display: none; }
-html[data-view="notes"] #patch-notes { display: block; }
+html[data-view] .hero,
+html[data-view] #main,
+html[data-view] [data-nav="rules"],
+html[data-view] [data-rules-only],
+html:not([data-view]) #patch-notes,
+html:not([data-view]) [data-nav="notes"] { display: none; }
+html[data-view] #patch-notes { display: block; }
 
 /* ヒーロー */
 .hero {
@@ -1363,6 +1363,7 @@ html[data-view="notes"] #patch-notes { display: block; }
 (function () {
   var h = location.hash;
   if (h === "#patch-notes" || /^#v\d/.test(h)) document.documentElement.setAttribute("data-view", "notes");
+  else if (h === "#patch-notes-playtest" || /^#playtest-v\d/.test(h)) document.documentElement.setAttribute("data-view", "playtest");
 })();
 </script>
 </head>
@@ -1751,7 +1752,7 @@ html[data-view="notes"] #patch-notes { display: block; }
   <div class="notes">
     <header class="chapter__head">
       <h2 id="notes-h">パッチノート</h2>
-      <p class="chapter__lead">版ごとの更新内容です。新しい版が上にあります。</p>
+      <p class="chapter__lead" data-notes-lead>版ごとの更新内容です。新しい版が上にあります。</p>
     </header>
     <p class="notes__status" data-notes-status role="status">読み込み中…</p>
     <div class="releases" data-notes></div>
@@ -1980,22 +1981,48 @@ html[data-view="notes"] #patch-notes { display: block; }
       });
     }, { rootMargin: "-30% 0px -60% 0px" });
     sections.forEach(function (s) { observer.observe(s); });
+    return observer;
   }
 
   watchSections(document.querySelector('[data-nav="rules"]'), document.querySelectorAll("#top, #main .chapter"));
 
-  /* パッチノート：patch-notes.md を読み込んで表示する（書き方は README と patch-notes.md の先頭） */
-  var NOTES_URL = "patch-notes.md";
-  var NOTES_FALLBACK_URL = "https://wttk05.github.io/CrossPiecesArena/rules/patch-notes.md";
-  var NOTES_PUBLIC_URL = "https://wttk05.github.io/CrossPiecesArena/rules/#patch-notes";
+  /* パッチノート：patch-notes.md / patch-notes-playtest.md を読み込んで表示する */
+  var NOTES_SOURCES = {
+    notes: {
+      url: "patch-notes.md",
+      fallbackUrl: "https://wttk05.github.io/CrossPiecesArena/rules/patch-notes.md",
+      publicUrl: "https://wttk05.github.io/CrossPiecesArena/rules/#patch-notes",
+      title: "パッチノート | クロスピースアリーナ（CrossPieces Arena）",
+      heading: "パッチノート",
+      lead: "版ごとの更新内容です。新しい版が上にあります。",
+      idPrefix: "",
+      hashPattern: /^#v\d/,
+      showLatest: true
+    },
+    playtest: {
+      url: "patch-notes-playtest.md",
+      fallbackUrl: "https://wttk05.github.io/CrossPiecesArena/rules/patch-notes-playtest.md",
+      publicUrl: "https://wttk05.github.io/CrossPiecesArena/rules/#patch-notes-playtest",
+      title: "パッチノート（Playtest） | クロスピースアリーナ（CrossPieces Arena）",
+      heading: "パッチノート（Playtest）",
+      lead: "Playtest 時の更新内容です。新しい版が上にあります。",
+      idPrefix: "playtest-",
+      hashPattern: /^#playtest-v\d/,
+      showLatest: false
+    }
+  };
   var GROUP_KINDS = [
     { test: /^(ゲーム全般|全般|全体)/, kind: "general", mark: "全" },
     { test: /^駒/, kind: "piece", mark: "駒" }
   ];
+  var notesHeading = document.getElementById("notes-h");
+  var notesLead = document.querySelector("[data-notes-lead]");
   var notesList = document.querySelector("[data-notes]");
   var notesStatus = document.querySelector("[data-notes-status]");
   var notesNav = document.querySelector("[data-notes-nav]");
-  var notesState = "idle";
+  var notesCache = {};
+  var notesRequests = {};
+  var notesObserver = null;
 
   function escapeHtml(s) {
     return s.replace(/[&<>"']/g, function (c) {
@@ -2015,19 +2042,17 @@ html[data-view="notes"] #patch-notes { display: block; }
       });
   }
 
-  // 見出し「0.4.1 - 2026-11-04 - Playtest」を版・日付・ラベルに分ける
+  // 見出し「1.0.0 - 2026-12-11」を版と日付に分ける
   function parseHeading(text) {
     var parts = text.trim().split(/\s+[-–—|]\s+/);
     var release = {
       version: parts[0].replace(/^\[(.*)\]$/, "$1").replace(/^v(?=\d)/i, ""),
       date: "",
-      labels: [],
       intro: [],
       groups: []
     };
     parts.slice(1).forEach(function (part) {
       if (!release.date && /^\d{4}-\d{2}-\d{2}$/.test(part)) release.date = part;
-      else release.labels.push(part);
     });
     return release;
   }
@@ -2091,8 +2116,8 @@ html[data-view="notes"] #patch-notes { display: block; }
     return releases;
   }
 
-  function releaseId(release) {
-    return "v" + release.version.replace(/[^0-9A-Za-z._-]/g, "-");
+  function releaseId(release, idPrefix) {
+    return (idPrefix || "") + "v" + release.version.replace(/[^0-9A-Za-z._-]/g, "-");
   }
 
   function formatDate(iso) {
@@ -2123,12 +2148,9 @@ html[data-view="notes"] #patch-notes { display: block; }
     return { kind: "other", mark: title.charAt(0) };
   }
 
-  function renderRelease(release, isLatest) {
-    var id = releaseId(release);
-    var tags = release.labels.map(function (label) {
-      return '<span class="release__tag">' + inline(label) + "</span>";
-    });
-    if (isLatest) tags.push('<span class="release__tag release__tag--latest">最新</span>');
+  function renderRelease(release, isLatest, idPrefix) {
+    var id = releaseId(release, idPrefix);
+    var tags = isLatest ? ['<span class="release__tag release__tag--latest">最新</span>'] : [];
     var groups = release.groups.map(function (g) {
       var kind = groupKind(g.title);
       var title = g.title
@@ -2153,28 +2175,45 @@ html[data-view="notes"] #patch-notes { display: block; }
     notesStatus.hidden = !html;
   }
 
-  function renderNotes(releases) {
+  function clearNotesContent() {
+    if (notesObserver) {
+      notesObserver.disconnect();
+      notesObserver = null;
+    }
+    notesList.innerHTML = "";
+    notesNav.innerHTML = "";
+  }
+
+  function renderNotes(releases, source) {
+    clearNotesContent();
     if (!releases.length) {
       setNotesStatus("まだ更新情報はありません。");
       return;
     }
     setNotesStatus("");
-    notesList.innerHTML = releases.map(function (r, i) { return renderRelease(r, i === 0); }).join("");
-    notesNav.innerHTML = releases.map(function (r) {
-      return '<li><a href="#' + releaseId(r) + '">' + escapeHtml(r.version) + "</a></li>";
+    notesList.innerHTML = releases.map(function (r, i) {
+      return renderRelease(r, source.showLatest && i === 0, source.idPrefix);
     }).join("");
-    watchSections(notesNav.parentNode, notesList.querySelectorAll(".release"));
+    notesNav.innerHTML = releases.map(function (r) {
+      return '<li><a href="#' + releaseId(r, source.idPrefix) + '">' + escapeHtml(r.version) + "</a></li>";
+    }).join("");
+    notesObserver = watchSections(notesNav.parentNode, notesList.querySelectorAll(".release"));
   }
 
-  function showNotesError() {
+  function showNotesError(sourceKey) {
+    if (view !== sourceKey) return;
+    var source = NOTES_SOURCES[sourceKey];
+    clearNotesContent();
     if (location.protocol === "file:") {
       setNotesStatus('パッチノートを読み込めませんでした。インターネットにつながっているか確かめるか、<a href="' +
-        NOTES_PUBLIC_URL + '">公開ページのパッチノート</a>をご覧ください。');
+        source.publicUrl + '">公開ページのパッチノート</a>をご覧ください。');
       return;
     }
     setNotesStatus('パッチノートを読み込めませんでした。時間をおいて、もう一度お試しください。' +
       '<button type="button" class="btn btn--ghost btn--small" data-notes-retry>もう一度読み込む</button>');
-    notesStatus.querySelector("[data-notes-retry]").addEventListener("click", loadNotes);
+    notesStatus.querySelector("[data-notes-retry]").addEventListener("click", function () {
+      loadNotes(sourceKey);
+    });
   }
 
   function fetchText(url) {
@@ -2184,47 +2223,63 @@ html[data-view="notes"] #patch-notes { display: block; }
     });
   }
 
-  // 同じ場所の patch-notes.md を読み、読めなければ公開ページのものを読む
+  // 同じ場所の Markdown を読み、読めなければ公開ページのものを読む
   // （ダウンロードした HTML や、ファイル1つだけを配るプレビューでも見られるようにする）
-  function loadNotes() {
-    if (notesState !== "idle") return;
-    if (!window.fetch) {
-      showNotesError();
+  function loadNotes(sourceKey) {
+    var source = NOTES_SOURCES[sourceKey];
+    if (!source) return;
+    notesHeading.textContent = source.heading;
+    notesLead.textContent = source.lead;
+    if (notesCache[sourceKey]) {
+      renderNotes(notesCache[sourceKey], source);
+      if (source.hashPattern.test(location.hash)) scrollToHash();
       return;
     }
-    notesState = "loading";
+    clearNotesContent();
+    if (!window.fetch) {
+      showNotesError(sourceKey);
+      return;
+    }
     setNotesStatus("読み込み中…");
-    fetchText(NOTES_URL)
-      .catch(function () { return fetchText(NOTES_FALLBACK_URL); })
+    if (notesRequests[sourceKey]) return;
+    notesRequests[sourceKey] = fetchText(source.url)
+      .catch(function () { return fetchText(source.fallbackUrl); })
       .then(function (md) {
-        renderNotes(parseNotes(md));
-        notesState = "done";
-        if (/^#v\d/.test(location.hash)) scrollToHash();
+        var releases = parseNotes(md);
+        notesCache[sourceKey] = releases;
+        notesRequests[sourceKey] = null;
+        if (view === sourceKey) {
+          renderNotes(releases, source);
+          if (source.hashPattern.test(location.hash)) scrollToHash();
+        }
       })
       .catch(function () {
-        notesState = "idle";
-        showNotesError();
+        notesRequests[sourceKey] = null;
+        showNotesError(sourceKey);
       });
   }
 
-  /* 面の切替：URL の # が #patch-notes か #v（版）ならパッチノート、それ以外は遊び方・ルール */
+  /* 面の切替：URL の # に応じて遊び方・ルール / パッチノート / Playtest パッチノートを切り替える */
   var root = document.documentElement;
   var rulesMain = document.getElementById("main");
   var notesMain = document.getElementById("patch-notes");
   var skipLink = document.querySelector(".skip");
   var viewTabs = document.querySelectorAll("[data-view-tab]");
-  var TITLES = { rules: document.title, notes: "パッチノート | クロスピースアリーナ（CrossPieces Arena）" };
+  var RULES_TITLE = document.title;
   var view = null;
 
-  function isNotesHash(hash) {
-    return hash === "#patch-notes" || /^#v\d/.test(hash);
+  function viewForHash(hash) {
+    if (hash === "#patch-notes" || /^#v\d/.test(hash)) return "notes";
+    if (hash === "#patch-notes-playtest" || /^#playtest-v\d/.test(hash)) return "playtest";
+    return "rules";
   }
 
   // 面を切り替えたときは、なめらかなスクロールを使わずに目的の位置へ移る
   function scrollToHash() {
     var id = "";
     try { id = decodeURIComponent(location.hash.slice(1)); } catch (e) { id = ""; }
-    var target = id && id !== "top" && id !== "patch-notes" ? document.getElementById(id) : null;
+    var target = id && id !== "top" && id !== "patch-notes" && id !== "patch-notes-playtest"
+      ? document.getElementById(id) : null;
     if (target) target.scrollIntoView({ behavior: "instant", block: "start" });
     else window.scrollTo({ top: 0, left: 0, behavior: "instant" });
   }
@@ -2232,8 +2287,8 @@ html[data-view="notes"] #patch-notes { display: block; }
   function showView(next) {
     if (next === view) return false;
     view = next;
-    var isNotes = next === "notes";
-    if (isNotes) root.setAttribute("data-view", "notes");
+    var isNotes = next !== "rules";
+    if (isNotes) root.setAttribute("data-view", next);
     else root.removeAttribute("data-view");
     rulesMain.hidden = isNotes;
     notesMain.hidden = !isNotes;
@@ -2242,12 +2297,12 @@ html[data-view="notes"] #patch-notes { display: block; }
       else tab.removeAttribute("aria-current");
     });
     skipLink.setAttribute("href", isNotes ? "#patch-notes" : "#main");
-    document.title = TITLES[next];
-    if (isNotes) loadNotes();
+    document.title = isNotes ? NOTES_SOURCES[next].title : RULES_TITLE;
+    if (isNotes) loadNotes(next);
     return true;
   }
 
-  showView(isNotesHash(location.hash) ? "notes" : "rules");
+  showView(viewForHash(location.hash));
 
   // 面が変わるリンクは、ブラウザのなめらかなスクロールと競合しないようにここで切り替える
   document.addEventListener("click", function (event) {
@@ -2255,7 +2310,7 @@ html[data-view="notes"] #patch-notes { display: block; }
     var link = event.target.closest ? event.target.closest('a[href^="#"]') : null;
     if (!link) return;
     var hash = link.getAttribute("href");
-    var next = isNotesHash(hash) ? "notes" : "rules";
+    var next = viewForHash(hash);
     if (next === view) return;
     event.preventDefault();
     history.pushState(null, "", hash);
@@ -2265,7 +2320,7 @@ html[data-view="notes"] #patch-notes { display: block; }
 
   // 戻る・進むや、URL の # を直接書き換えたとき
   window.addEventListener("hashchange", function () {
-    if (showView(isNotesHash(location.hash) ? "notes" : "rules")) scrollToHash();
+    if (showView(viewForHash(location.hash))) scrollToHash();
   });
 
   /* 印刷時は質問の答えをすべて開く */
